@@ -1,8 +1,28 @@
 package maestro.android.chromedevtools
 
 import com.google.common.truth.Truth.assertThat
+import dadb.AdbShellResponse
+import dadb.AdbStream
+import dadb.Dadb
+import dadb.InstallResult
+import dadb.SyncResult
+import dadb.UninstallResult
+import maestro.TreeNode
+import maestro.android.AndroidDeviceConnection
+import okio.Buffer
+import okio.Pipe
+import okio.Sink
+import okio.Source
+import okio.Timeout
+import okio.buffer
+import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
 import org.junit.jupiter.api.Test
+import java.io.File
 import java.net.InetSocketAddress
+import java.security.MessageDigest
+import java.time.Duration
+import java.util.Base64
+import java.util.concurrent.CountDownLatch
 
 class DadbChromeDevToolsClientTest {
 
@@ -18,5 +38,305 @@ class DadbChromeDevToolsClientTest {
         val socketAddr = InetSocketAddress(resolved, 9222)
 
         assertThat(socketAddr.hostString).isEqualTo(hostname)
+    }
+
+    // ── only the on-screen app's sockets are queried ──
+
+    @Test
+    fun `a frozen socket of another app does not block the on-screen app's webview`() {
+        // Another app's process loaded a WebView and was then frozen in the background: its socket is
+        // listed (first) but never answers. Queried in turn, it used up the whole augmentation budget
+        // and the on-screen app's WebView was never read.
+        val frozen = NeverRespondingStream()
+        val opened = mutableListOf<String>()
+        val streams = ArrayDeque<() -> AdbStream>(listOf(
+            { CannedHttpStream(httpResponse(webViewListing("/devtools/page/2"))) },
+            { WebSocketServerStream(HEALTHY_NODE_RESPONSE) },
+        ))
+        val dadb = FakeDadb(
+            onShell = shellWith(
+                sockets = listOf("webview_devtools_remote_111", "webview_devtools_remote_222"),
+                processes = mapOf(111 to "com.other.app", 222 to "com.example.app"),
+            ),
+            onOpen = { destination ->
+                synchronized(opened) { opened += destination }
+                if (destination == "localabstract:webview_devtools_remote_111") frozen
+                else streams.removeFirst()()
+            },
+        )
+
+        val nodes = try {
+            // A generous step bound, so only skipping the frozen socket can finish in time.
+            clientOver(dadb, stepTimeoutMillis = 30_000).use { client ->
+                assertTimeoutPreemptively<List<TreeNode>>(Duration.ofSeconds(5)) {
+                    client.getWebViewTreeNodes(setOf("com.example.app"))
+                }
+            }
+        } finally {
+            frozen.release()
+        }
+
+        assertThat(nodes).containsExactly(TreeNode(attributes = mutableMapOf("text" to "Hello WebView")))
+        assertThat(opened).doesNotContain("localabstract:webview_devtools_remote_111")
+    }
+
+    @Test
+    fun `sockets of other apps are not opened, but every process of the owning package is`() {
+        val dadb = FakeDadb(
+            onShell = shellWith(
+                sockets = listOf(
+                    "webview_devtools_remote_111", // the app's main process
+                    "webview_devtools_remote_222", // one of its private processes
+                    "webview_devtools_remote_666", // a global process named under the package
+                    "webview_devtools_remote_333", // another app
+                    "webview_devtools_remote_444", // a package whose name merely starts the same
+                    "webview_devtools_remote_555", // a process that has since exited
+                ),
+                processes = mapOf(
+                    111 to "com.example.app",
+                    222 to "com.example.app:web",
+                    666 to "com.example.app.web",
+                    333 to "com.other.app",
+                    444 to "com.example.apptwo",
+                ),
+            ),
+            onOpen = { error("no socket is opened by discovery") },
+        )
+
+        val sockets = clientOver(dadb).use { client ->
+            client.discoverWebViewSockets(setOf("com.example.app"))
+        }
+
+        assertThat(sockets).containsExactly(
+            "webview_devtools_remote_111",
+            "webview_devtools_remote_222",
+            "webview_devtools_remote_666",
+        )
+    }
+
+    @Test
+    fun `an on-screen WebView with no socket of its package is warned about once`() {
+        // A process named outside its package is not recognised. Its WebView then silently falls back
+        // to the native hierarchy, so the miss must be visible in the log, once rather than per fetch.
+        val dadb = FakeDadb(
+            onShell = shellWith(
+                sockets = listOf("webview_devtools_remote_111"),
+                processes = mapOf(111 to "shared.process"),
+            ),
+            onOpen = { error("no socket is opened by discovery") },
+        )
+
+        val warnings = capturingWarnings {
+            clientOver(dadb).use { client ->
+                repeat(3) { assertThat(client.discoverWebViewSockets(setOf("com.example.app"))).isEmpty() }
+            }
+        }
+
+        assertThat(warnings).hasSize(1)
+        assertThat(warnings.single()).contains("com.example.app")
+        assertThat(warnings.single()).contains("shared.process")
+    }
+
+    @Test
+    fun `skipping other apps' sockets is not warned about`() {
+        val dadb = FakeDadb(
+            onShell = shellWith(
+                sockets = listOf("webview_devtools_remote_111", "webview_devtools_remote_222"),
+                processes = mapOf(111 to "com.other.app", 222 to "com.example.app"),
+            ),
+            onOpen = { error("no socket is opened by discovery") },
+        )
+
+        val warnings = capturingWarnings {
+            clientOver(dadb).use { client -> client.discoverWebViewSockets(setOf("com.example.app")) }
+        }
+
+        assertThat(warnings).isEmpty()
+    }
+
+    @Test
+    fun `with no known owner every socket is queried, as before`() {
+        val dadb = FakeDadb(
+            onShell = shellWith(
+                sockets = listOf("webview_devtools_remote_111", "webview_devtools_remote_222"),
+                processes = emptyMap(),
+            ),
+            onOpen = { error("no socket is opened by discovery") },
+        )
+
+        val sockets = clientOver(dadb).use { client -> client.discoverWebViewSockets(emptySet()) }
+
+        assertThat(sockets).containsExactly("webview_devtools_remote_111", "webview_devtools_remote_222")
+    }
+
+    // WARN-and-above messages the client logs (through the `maestro.Maestro` logger) while [block] runs.
+    private fun capturingWarnings(block: () -> Unit): List<String> {
+        val messages = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val appender = object : org.apache.logging.log4j.core.appender.AbstractAppender(
+            "capture-warnings", null, null, true, org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY,
+        ) {
+            override fun append(event: org.apache.logging.log4j.core.LogEvent) {
+                if (event.level.isMoreSpecificThan(org.apache.logging.log4j.Level.WARN)) {
+                    messages += event.message.formattedMessage
+                }
+            }
+        }
+        val logger = org.apache.logging.log4j.LogManager.getLogger("maestro.Maestro") as org.apache.logging.log4j.core.Logger
+        // Without a test config Log4j2 logs at ERROR only, which would drop the warning before the appender.
+        val previousLevel = logger.level
+        appender.start()
+        logger.addAppender(appender)
+        logger.level = org.apache.logging.log4j.Level.WARN
+        try {
+            block()
+        } finally {
+            logger.level = previousLevel
+            logger.removeAppender(appender)
+            appender.stop()
+        }
+        return messages.toList()
+    }
+
+    // Answers socket discovery (`cat /proc/net/unix`) with [sockets], and the owner lookup with each
+    // pid's /proc/<pid>/cmdline: the process name, NUL-terminated. Pids missing from [processes] read
+    // as empty, like a process that has exited.
+    private fun shellWith(sockets: List<String>, processes: Map<Int, String>): (String) -> AdbShellResponse = { command ->
+        when {
+            command.contains("/proc/net/unix") -> socketListing(*sockets.toTypedArray())
+            command.contains("cmdline") -> {
+                val pids = command.substringAfter("for p in ").substringBefore(";").trim().split(" ").map { it.toInt() }
+                AdbShellResponse(
+                    pids.joinToString("") { pid -> "pid:$pid\n${processes[pid]?.let { "$it\u0000" } ?: ""}\n" },
+                    "",
+                    0,
+                )
+            }
+            else -> error("unexpected shell command: $command")
+        }
+    }
+
+    private fun clientOver(dadb: Dadb, stepTimeoutMillis: Long = 500): DadbChromeDevToolsClient =
+        DadbChromeDevToolsClient(AndroidDeviceConnection.forTest(dadb = dadb), stepTimeoutMillis)
+
+    private fun httpResponse(body: String): String {
+        return "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Length: ${body.encodeToByteArray().size}\r\n" +
+            "Connection: close\r\n" +
+            "\r\n" +
+            body
+    }
+
+    private fun webViewListing(pagePath: String): String =
+        """[{"description":"{\"attached\":true,\"empty\":false,\"height\":600,\"screenX\":0,\"screenY\":0,\"visible\":true,\"width\":400}","webSocketDebuggerUrl":"ws://127.0.0.1$pagePath"}]"""
+
+    private class CannedHttpStream(response: String) : AdbStream {
+        override val source = Buffer().writeUtf8(response)
+        override val sink = Buffer()
+        override fun close() = Unit
+    }
+
+    /**
+     * A minimal websocket server over a fake adb stream: answers the HTTP upgrade handshake,
+     * then pushes [responsePayload] as a single unmasked text frame. The client's own frames are
+     * absorbed unparsed; only the handshake headers are read (for the key).
+     */
+    private class WebSocketServerStream(responsePayload: String) : AdbStream {
+        private val request = Pipe(1024L * 1024)
+        private val response = Pipe(1024L * 1024)
+
+        override val source = response.source.buffer()
+        override val sink = request.sink.buffer()
+
+        override fun close() = Unit
+
+        init {
+            Thread {
+                val reader = request.source.buffer()
+                var key = ""
+                while (true) {
+                    val line = reader.readUtf8LineStrict()
+                    if (line.isEmpty()) break
+                    if (line.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
+                        key = line.substringAfter(':').trim()
+                    }
+                }
+                val accept = Base64.getEncoder().encodeToString(
+                    MessageDigest.getInstance("SHA-1")
+                        .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray())
+                )
+                val payload = responsePayload.encodeToByteArray()
+                check(payload.size <= 0xFFFF) { "fixture encodes at most 16-bit frame lengths" }
+                val out = response.sink.buffer()
+                out.writeUtf8("HTTP/1.1 101 Switching Protocols\r\n")
+                out.writeUtf8("Upgrade: websocket\r\n")
+                out.writeUtf8("Connection: Upgrade\r\n")
+                out.writeUtf8("Sec-WebSocket-Accept: $accept\r\n")
+                out.writeUtf8("\r\n")
+                out.writeByte(0x81) // FIN + text frame
+                if (payload.size < 126) {
+                    out.writeByte(payload.size)
+                } else {
+                    out.writeByte(126) // 16-bit extended length follows
+                    out.writeShort(payload.size)
+                }
+                out.write(payload)
+                out.flush()
+                out.close()
+            }.apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private class FakeDadb(
+        private val onShell: (String) -> AdbShellResponse = { error("shell not stubbed") },
+        private val onOpen: (String) -> AdbStream = { error("open not stubbed") },
+    ) : Dadb {
+        override fun open(destination: String): AdbStream = onOpen(destination)
+        override fun supportsFeature(feature: String): Boolean = true
+        override fun shell(command: String): AdbShellResponse = onShell(command)
+        override fun install(file: File, vararg options: String): InstallResult = error("install not stubbed")
+        override fun uninstall(packageName: String): UninstallResult = error("uninstall not stubbed")
+        override fun pull(dst: File, remotePath: String): SyncResult = error("pull not stubbed")
+        override fun pull(sink: Sink, remotePath: String): SyncResult = error("pull not stubbed")
+        override fun push(src: File, remotePath: String, mode: Int, lastModifiedMs: Long): SyncResult =
+            error("push not stubbed")
+        override fun close() {}
+        override fun toString() = "fake-serial"
+    }
+
+    private class NeverRespondingStream : AdbStream {
+        private val latch = CountDownLatch(1)
+
+        override val source = object : Source {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                latch.await()
+                return -1L
+            }
+
+            override fun timeout(): Timeout = Timeout.NONE
+
+            override fun close() = Unit
+        }.buffer()
+
+        override val sink = Buffer()
+
+        override fun close() = Unit
+
+        fun release() = latch.countDown()
+    }
+
+    /** A `cat /proc/net/unix` response listing one abstract socket row per name. */
+    private fun socketListing(vararg names: String) = AdbShellResponse(
+        names.joinToString("") { "0000000000000000: 00000002 00000000 00010000 0001 01 54321 @$it\n" },
+        "",
+        0,
+    )
+
+    private companion object {
+        const val HEALTHY_NODE_RESPONSE =
+            """{"id":1,"result":{"result":{"type":"object","value":{"attributes":{"text":"Hello WebView"},"children":[]}}}}"""
     }
 }

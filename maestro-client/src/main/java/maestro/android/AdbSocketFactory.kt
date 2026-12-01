@@ -2,6 +2,7 @@ package maestro.android
 
 import dadb.AdbStream
 import java.io.FilterOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -9,6 +10,17 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketAddress
 import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 
 class AdbSocketFactory(private val opener: (host: String, port: Int) -> AdbStream) : SocketFactory() {
@@ -26,6 +38,56 @@ class AdbSocketFactory(private val opener: (host: String, port: Int) -> AdbStrea
 
     override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
         createSocket(address, port)
+}
+
+// A blocked dadb shell call may outlive its deadline. Cap the number of workers per device.
+internal const val ADB_IO_POOL_MAX = 16
+private val adbIoThreadCount = AtomicInteger()
+
+// One bounded worker pool per devtools client, created here and shut down in the client's close().
+internal fun newAdbIoExecutor(): ExecutorService = ThreadPoolExecutor(
+    0,
+    ADB_IO_POOL_MAX,
+    60L,
+    TimeUnit.SECONDS,
+    SynchronousQueue(),
+) { runnable ->
+    Thread(runnable, "AdbSocketIo-${adbIoThreadCount.incrementAndGet()}").apply { isDaemon = true }
+}
+
+// Submits one blocking dadb call to the client's capped pool. Pool exhaustion fails fast instead
+// of queueing: every worker is parked against a wedged transport (see newAdbIoExecutor).
+private fun <T> submitAdbCall(executor: ExecutorService, operation: String, block: () -> T): Future<T> =
+    try {
+        executor.submit(Callable { block() })
+    } catch (e: RejectedExecutionException) {
+        throw IOException("$operation failed: all $ADB_IO_POOL_MAX adb I/O workers are busy", e)
+    }
+
+// Timed wait with the shared timeout policy: cancel the worker (abandoning it if parked in a
+// raw socket read, see newAdbIoExecutor) and unblock the caller.
+private fun <T> Future<T>.awaitBounded(timeoutMillis: Long, operation: String): T =
+    try {
+        get(timeoutMillis, TimeUnit.MILLISECONDS)
+    } catch (e: TimeoutException) {
+        cancel(true)
+        throw SocketTimeoutException("$operation timed out after ${timeoutMillis}ms")
+    }
+
+// Runs one blocking dadb call on the shared capped pool and bounds the caller's wait, for module
+// callers performing WebView ownership lookups over the shell. An ExecutionException rethrows its
+// cause unwrapped so typed failures (DeviceConnectionException, JVM Errors) survive the handoff;
+// an interrupt of the waiting caller propagates raw so the caller decides whether it aborts.
+internal fun <T> boundedAdbCall(executor: ExecutorService, timeoutMillis: Long, operation: String, block: () -> T): T {
+    val future = submitAdbCall(executor, operation, block)
+    return try {
+        future.awaitBounded(timeoutMillis, operation)
+    } catch (e: InterruptedException) {
+        future.cancel(true)
+        throw e
+    } catch (e: ExecutionException) {
+        throw e.cause ?: e
+    }
 }
 
 private class AdbSocket(private val opener: (host: String, port: Int) -> AdbStream) : Socket() {
