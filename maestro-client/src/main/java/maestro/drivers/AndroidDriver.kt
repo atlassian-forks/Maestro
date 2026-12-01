@@ -332,7 +332,7 @@ class AndroidDriver(
             val treeNode = androidWebViewHierarchyClient.augmentHierarchy(
                 baseTree,
                 chromeDevToolsEnabled,
-                webViewPackages = webViewPackages(document),
+                webViewPackages = { webViewPackages(document) },
             )
 
             if (excludeKeyboardElements) {
