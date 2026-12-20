@@ -638,10 +638,18 @@ class LocalSimulatorUtils(private val tempFileHandler: TempFileHandler) {
     data class ScreenRecording(
         val process: Process,
         val file: File,
-    )
+    ) {
+        internal var idbRecorder: IdbScreenRecorder? = null
+    }
 
     fun startScreenRecording(deviceId: String): ScreenRecording {
+        val options = IOSRecordingOptions.fromEnvironment()
         val tempDir = tempFileHandler.createTempDirectory()
+        if (options.backend == IOSRecordingOptions.Backend.IDB) {
+            val file = File(tempDir, "screenrecording.mov")
+            val recorder = IdbScreenRecorder.start(deviceId, file, options)
+            return ScreenRecording(recorder.process, file).also { it.idbRecorder = recorder }
+        }
         val inputStream = LocalSimulatorUtils::class.java.getResourceAsStream("/screenrecord.sh")
         if (inputStream != null) {
             val recording = File(tempDir, "screenrecording.mov")
@@ -721,8 +729,13 @@ class LocalSimulatorUtils(private val tempFileHandler: TempFileHandler) {
     }
 
     fun stopScreenRecording(screenRecording: ScreenRecording): File {
-        screenRecording.process.outputStream.close()
-        screenRecording.process.waitFor()
+        val idbRecorder = screenRecording.idbRecorder
+        if (idbRecorder != null) {
+            idbRecorder.close()
+        } else {
+            screenRecording.process.outputStream.close()
+            screenRecording.process.waitFor()
+        }
         // make the media duration match the movie duration so browsers report the real length
         Mp4DurationNormalizer.normalize(screenRecording.file)
         return screenRecording.file
